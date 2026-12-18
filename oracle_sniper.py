@@ -118,6 +118,7 @@ AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
 # Tried in order on every attempt: biggest free size first, then smaller ones.
 SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
+FALLBACK_SHAPES = [s.strip() for s in env("FALLBACK_SHAPES", "VM.Standard.E2.1.Micro").split(",") if s.strip()]
 # Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
 IS_FLEX = SHAPE.endswith(".Flex")
 if not IS_FLEX:
@@ -224,24 +225,37 @@ def has_internet_route(network, route_table_id):
                and r.destination == "0.0.0.0/0" for r in rules)
 
 
-def pick_image(compute):
-    if IMAGE_OCID:
+def pick_image(compute, shape):
+    if IMAGE_OCID and shape == SHAPE:
         return IMAGE_OCID
-    images = compute.list_images(
-        compartment_id=COMPARTMENT,
-        operating_system=OS_NAME,
-        operating_system_version=OS_VERSION,
-        shape=SHAPE,
-        sort_by="TIMECREATED",
-        sort_order="DESC",
-    ).data
-    preferred = [i for i in images if "minimal" not in i.display_name.lower()
-                 and "gpu" not in i.display_name.lower()]
-    chosen = (preferred or images or [None])[0]
-    if chosen is None:
-        fail(f"No image found for {OS_NAME} {OS_VERSION} on {SHAPE}. Set OCI_IMAGE_OCID.")
-    log(f"Using image: {chosen.display_name}")  # public Oracle image name, not secret
-    return chosen.id
+    for version in (OS_VERSION, "22.04"):
+        images = compute.list_images(
+            compartment_id=COMPARTMENT,
+            operating_system=OS_NAME,
+            operating_system_version=version,
+            shape=shape,
+            sort_by="TIMECREATED",
+            sort_order="DESC",
+        ).data
+        preferred = [i for i in images if "minimal" not in i.display_name.lower()
+                     and "gpu" not in i.display_name.lower()]
+        chosen = (preferred or images or [None])[0]
+        if chosen is not None:
+            log(f"Using image for {shape}: {chosen.display_name}")  # public Oracle image name, not secret
+            return chosen.id
+    return None
+
+
+def build_targets():
+    targets = [(SHAPE, o, m) for o, m in SHAPE_CONFIGS]
+    for fb in FALLBACK_SHAPES:
+        if fb == SHAPE:
+            continue
+        if fb.endswith(".Flex"):
+            targets.extend((fb, o, m) for o, m in SHAPE_CONFIGS)
+        else:
+            targets.append((fb, 0, 0))
+    return targets
 
 
 def public_ip_of(compute, network, instance_id):
@@ -284,29 +298,51 @@ def run():
 
     ad = pick_availability_domain(identity)
     subnet_id = pick_subnet(network)
-    image_id = pick_image(compute)
-    sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
+    raw_targets = build_targets()
+    image_by_shape = {}
+    for target_shape, _, _ in raw_targets:
+        if target_shape not in image_by_shape:
+            image_by_shape[target_shape] = pick_image(compute, target_shape)
+
+    active_targets = [t for t in raw_targets if image_by_shape.get(t[0])]
+    if not active_targets:
+        fail(f"No image found for {OS_NAME} {OS_VERSION} on any configured shape. Set OCI_IMAGE_OCID.")
+
+    summary = ", ".join(
+        f"{s} ({o:g} OCPU/{m:g} GB)" if s.endswith(".Flex") else f"{s} (1 OCPU/1 GB)"
+        for s, o, m in active_targets
+    )
+    log(f"Region {OCI_CONFIG['region']} | trying: {summary}")
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
-    while True:
+    wait = RETRY_INTERVAL
+    first_attempt = True
+    while active_targets:
         attempt += 1
-        wait = RETRY_INTERVAL
-        limit_hits = 0
+        round_targets = list(active_targets)
+        for target_shape, ocpus, mem in round_targets:
+            if not first_attempt:
+                if time.time() + wait > deadline:
+                    log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
+                    return
+                time.sleep(wait)
+                wait = RETRY_INTERVAL
+            first_attempt = False
 
-        for ocpus, mem in SHAPE_CONFIGS:
-            size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
+            is_flex = target_shape.endswith(".Flex")
+            size = f"{ocpus:g} OCPU/{mem:g} GB" if is_flex else "1 OCPU/1 GB"
             details = oci.core.models.LaunchInstanceDetails(
                 compartment_id=COMPARTMENT,
                 availability_domain=ad,
                 display_name=DISPLAY_NAME,
-                shape=SHAPE,
+                shape=target_shape,
                 shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
                     ocpus=ocpus, memory_in_gbs=mem
-                ) if IS_FLEX else None,
+                ) if is_flex else None,
                 source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
+                    image_id=image_by_shape[target_shape],
+                    boot_volume_size_in_gbs=BOOT_VOLUME_GB,
                 ),
                 create_vnic_details=oci.core.models.CreateVnicDetails(
                     subnet_id=subnet_id, assign_public_ip=True
@@ -317,25 +353,20 @@ def run():
                 inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
             except oci.exceptions.ServiceError as err:
                 if is_capacity_error(err):
-                    log(f"#{attempt} {size}: out of capacity")
-                    if time.time() + wait > deadline:
-                        log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
-                        return
-                    time.sleep(wait)
+                    log(f"#{attempt} {target_shape} {size}: out of capacity")
                     continue
                 if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
+                    log(f"#{attempt} {target_shape} rate limited (429) - backing off")
                     wait = RETRY_INTERVAL * 3
                     break
                 if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
-                    # Quota partly used elsewhere? A smaller size may still fit.
-                    log(f"#{attempt} {size}: service limit exceeded")
-                    limit_hits += 1
-                    if limit_hits == len(SHAPE_CONFIGS):
+                    log(f"#{attempt} {target_shape} {size}: service limit exceeded (dropping target)")
+                    active_targets = [t for t in active_targets if t != (target_shape, ocpus, mem)]
+                    if not active_targets:
                         send_email(
                             "OCI sniper stopped: limit exceeded",
-                            f"Every size was refused with a limit error:\n{err.message}\n\n"
-                            "You probably already use your free A1 quota on another instance.",
+                            f"Every configured shape was refused with a limit error:\n{err.message}\n\n"
+                            "You probably already use your free quota on another instance.",
                         )
                         set_github_output("done", "true")
                         return
@@ -343,7 +374,7 @@ def run():
                 raise
 
             mask(inst.id)
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
+            log(f"Launch accepted with {target_shape} {size}! Waiting for RUNNING...")
             state = wait_until_running(compute, inst.id)
             if state in ("TERMINATED", "TERMINATING"):
                 log(f"Instance went to {state} (capacity reclaimed). Retrying.")
@@ -352,12 +383,12 @@ def run():
             ip = public_ip_of(compute, network, inst.id)
             mask(ip)
             ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
+            log(f"SUCCESS: {target_shape} {size} is {state}. Details sent by email (not logged).")
             send_email(
                 "OCI instance created",
                 f"Your Oracle Cloud instance is ready.\n\n"
                 f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {SHAPE} ({size} RAM)\n"
+                f"Shape:     {target_shape} ({size} RAM)\n"
                 f"Region:    {OCI_CONFIG['region']}\n"
                 f"State:     {state}\n"
                 f"Public IP: {ip_text}\n"
@@ -368,11 +399,6 @@ def run():
             )
             set_github_output("done", "true")
             return
-
-        if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
-            return
-        time.sleep(wait)
 
 
 def main():
