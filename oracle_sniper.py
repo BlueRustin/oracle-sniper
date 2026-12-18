@@ -318,7 +318,10 @@ def run():
             except oci.exceptions.ServiceError as err:
                 if is_capacity_error(err):
                     log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
+                    if time.time() + wait > deadline:
+                        log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
+                        return
+                    time.sleep(wait)
                     continue
                 if err.status == 429:
                     log(f"#{attempt} rate limited (429) - backing off")
