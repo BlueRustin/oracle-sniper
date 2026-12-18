@@ -318,87 +318,92 @@ def run():
     attempt = 0
     wait = RETRY_INTERVAL
     first_attempt = True
+    idx = 0
     while active_targets:
         attempt += 1
-        round_targets = list(active_targets)
-        for target_shape, ocpus, mem in round_targets:
-            if not first_attempt:
-                if time.time() + wait > deadline:
-                    log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
-                    return
-                time.sleep(wait)
-                wait = RETRY_INTERVAL
-            first_attempt = False
+        idx = idx % len(active_targets)
+        target_shape, ocpus, mem = active_targets[idx]
 
-            is_flex = target_shape.endswith(".Flex")
-            size = f"{ocpus:g} OCPU/{mem:g} GB" if is_flex else "1 OCPU/1 GB"
-            details = oci.core.models.LaunchInstanceDetails(
-                compartment_id=COMPARTMENT,
-                availability_domain=ad,
-                display_name=DISPLAY_NAME,
-                shape=target_shape,
-                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                    ocpus=ocpus, memory_in_gbs=mem
-                ) if is_flex else None,
-                source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_by_shape[target_shape],
-                    boot_volume_size_in_gbs=BOOT_VOLUME_GB,
-                ),
-                create_vnic_details=oci.core.models.CreateVnicDetails(
-                    subnet_id=subnet_id, assign_public_ip=True
-                ),
-                metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-            )
-            try:
-                inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
-            except oci.exceptions.ServiceError as err:
-                if is_capacity_error(err):
-                    log(f"#{attempt} {target_shape} {size}: out of capacity")
-                    continue
-                if err.status == 429:
-                    log(f"#{attempt} {target_shape} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
-                    break
-                if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
-                    log(f"#{attempt} {target_shape} {size}: service limit exceeded (dropping target)")
-                    active_targets = [t for t in active_targets if t != (target_shape, ocpus, mem)]
-                    if not active_targets:
-                        send_email(
-                            "OCI sniper stopped: limit exceeded",
-                            f"Every configured shape was refused with a limit error:\n{err.message}\n\n"
-                            "You probably already use your free quota on another instance.",
-                        )
-                        set_github_output("done", "true")
-                        return
-                    continue
-                raise
+        if not first_attempt:
+            if time.time() + wait > deadline:
+                log(f"No capacity this run ({attempt - 1} attempt(s)). Next scheduled run will retry.")
+                return
+            time.sleep(wait)
+            wait = RETRY_INTERVAL
+        first_attempt = False
 
-            mask(inst.id)
-            log(f"Launch accepted with {target_shape} {size}! Waiting for RUNNING...")
-            state = wait_until_running(compute, inst.id)
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
+        is_flex = target_shape.endswith(".Flex")
+        size = f"{ocpus:g} OCPU/{mem:g} GB" if is_flex else "1 OCPU/1 GB"
+        details = oci.core.models.LaunchInstanceDetails(
+            compartment_id=COMPARTMENT,
+            availability_domain=ad,
+            display_name=DISPLAY_NAME,
+            shape=target_shape,
+            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                ocpus=ocpus, memory_in_gbs=mem
+            ) if is_flex else None,
+            source_details=oci.core.models.InstanceSourceViaImageDetails(
+                image_id=image_by_shape[target_shape],
+                boot_volume_size_in_gbs=BOOT_VOLUME_GB,
+            ),
+            create_vnic_details=oci.core.models.CreateVnicDetails(
+                subnet_id=subnet_id, assign_public_ip=True
+            ),
+            metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+        )
+        try:
+            inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
+        except oci.exceptions.ServiceError as err:
+            if is_capacity_error(err):
+                log(f"#{attempt} {target_shape} {size}: out of capacity")
+                idx += 1
                 continue
+            if err.status == 429:
+                log(f"#{attempt} {target_shape} {size}: rate limited (429) - backing off")
+                wait = RETRY_INTERVAL * 2
+                idx += 1
+                continue
+            if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
+                log(f"#{attempt} {target_shape} {size}: service limit exceeded (dropping target)")
+                active_targets = [t for t in active_targets if t != (target_shape, ocpus, mem)]
+                if not active_targets:
+                    send_email(
+                        "OCI sniper stopped: limit exceeded",
+                        f"Every configured shape was refused with a limit error:\n{err.message}\n\n"
+                        "You probably already use your free quota on another instance.",
+                    )
+                    set_github_output("done", "true")
+                    return
+                continue
+            raise
 
-            ip = public_ip_of(compute, network, inst.id)
-            mask(ip)
-            ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: {target_shape} {size} is {state}. Details sent by email (not logged).")
-            send_email(
-                "OCI instance created",
-                f"Your Oracle Cloud instance is ready.\n\n"
-                f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {target_shape} ({size} RAM)\n"
-                f"Region:    {OCI_CONFIG['region']}\n"
-                f"State:     {state}\n"
-                f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
-                f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                f"The GitHub workflow will now disable itself.\n",
-            )
-            set_github_output("done", "true")
-            return
+        mask(inst.id)
+        log(f"Launch accepted with {target_shape} {size}! Waiting for RUNNING...")
+        state = wait_until_running(compute, inst.id)
+        if state in ("TERMINATED", "TERMINATING"):
+            log(f"Instance went to {state} (capacity reclaimed). Retrying.")
+            idx += 1
+            continue
+
+        ip = public_ip_of(compute, network, inst.id)
+        mask(ip)
+        ip_text = ip or "(not assigned yet - check the console)"
+        log(f"SUCCESS: {target_shape} {size} is {state}. Details sent by email (not logged).")
+        send_email(
+            "OCI instance created",
+            f"Your Oracle Cloud instance is ready.\n\n"
+            f"Name:      {DISPLAY_NAME}\n"
+            f"Shape:     {target_shape} ({size} RAM)\n"
+            f"Region:    {OCI_CONFIG['region']}\n"
+            f"State:     {state}\n"
+            f"Public IP: {ip_text}\n"
+            f"OCID:      {inst.id}\n\n"
+            f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
+            f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
+            f"The GitHub workflow will now disable itself.\n",
+        )
+        set_github_output("done", "true")
+        return
 
 
 def main():
